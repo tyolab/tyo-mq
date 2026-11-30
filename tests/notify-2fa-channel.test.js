@@ -188,4 +188,40 @@ test('sender: a display name rides on the message and the push payload (both mod
     } finally { await srv.finish(); }
 });
 
+test('header text (1.12.4): RFC 2047 encoded words (B/Q, joined, latin1 charset) and raw UTF-8 bytes decode for Title/X-Tyo-Sender/Tags; ASCII, unknown charsets and bad base64 pass through unchanged', async () => {
+    const Notify = require('../lib/notify');
+    const d = Notify.decodeHeaderText;
+    const zh = '診所預約已確認';                                            // "clinic appointment confirmed"
+    const b64 = Buffer.from(zh, 'utf8').toString('base64');
+    assert.strictEqual(d('=?UTF-8?B?' + b64 + '?='), zh, 'B encoding');
+    assert.strictEqual(d('=?utf-8?Q?Caf=C3=A9_Demo?='), 'Café Demo', 'Q encoding, _ = space, lowercase charset');
+    assert.strictEqual(d('=?UTF-8?B?' + Buffer.from('Demo ').toString('base64') + '?= =?UTF-8?B?' + Buffer.from('Clinic').toString('base64') + '?='), 'Demo Clinic', 'adjacent words joined, separating whitespace dropped');
+    assert.strictEqual(d('Appointment: =?UTF-8?Q?=E2=9C=85?= confirmed'), 'Appointment: ✅ confirmed', 'mixed plain + encoded');
+    assert.strictEqual(d('=?ISO-8859-1?Q?Se=F1or?='), 'Señor', 'latin1 charset');
+    assert.strictEqual(d('=?X-UNKNOWN?B?AAAA?='), '=?X-UNKNOWN?B?AAAA?=', 'unknown charset left verbatim');
+    assert.strictEqual(d('=?UTF-8?B?!!!not base64!!!?='), '=?UTF-8?B?!!!not base64!!!?=', 'bad base64 left verbatim');
+    assert.strictEqual(d('Appointment confirmed'), 'Appointment confirmed', 'ASCII untouched');
+    assert.strictEqual(d('=?'), '=?');
+    assert.strictEqual(d(Buffer.from(zh, 'utf8').toString('latin1')), zh, 'raw UTF-8 bytes surfaced as latin1 are recovered');
+    assert.strictEqual(d('Café'), 'Café', 'a genuine latin1 string that is not valid UTF-8 stays as it is');
+    assert.strictEqual(d('bad\r\nTitle\u0000x'), 'badTitlex', 'CR/LF/controls stripped');
+
+    // Through the HTTP publish path: encoded-word headers and raw-byte headers both land decoded in the ring.
+    const srv = await startNotify();
+    try {
+        const r1 = await httpRequest(srv.port, 'PUT', '/notify/h1', { headers: { 'title': '=?UTF-8?B?' + b64 + '?=', 'x-tyo-sender': '=?UTF-8?Q?Demo_=E8=A8=BA=E6=89=80?=', 'tags': '=?UTF-8?B?' + Buffer.from('白色,warning').toString('base64') + '?=' }, body: 'body' });
+        assert.strictEqual(r1.status, 200, r1.body);
+        assert.strictEqual(r1.json.title, zh); assert.strictEqual(r1.json.sender, 'Demo 診所'); assert.deepStrictEqual(r1.json.tags, ['白色', 'warning']);
+        // raw UTF-8 bytes on the wire (what curl sends): Node hands them to us as latin1
+        const r2 = await httpRequest(srv.port, 'PUT', '/notify/h1', { headers: { 'title': Buffer.from(zh, 'utf8').toString('latin1'), 'x-tyo-sender': Buffer.from('診所', 'utf8').toString('latin1') }, body: 'body' });
+        assert.strictEqual(r2.status, 200, r2.body);
+        assert.strictEqual(r2.json.title, zh); assert.strictEqual(r2.json.sender, '診所');
+        // JSON body path unchanged
+        const r3 = await httpRequest(srv.port, 'POST', '/notify', { body: { topic: 'h1', title: zh, message: 'm', sender: 'Demo Clinic' } });
+        assert.strictEqual(r3.status, 200, r3.body); assert.strictEqual(r3.json.title, zh); assert.strictEqual(r3.json.sender, 'Demo Clinic');
+        const since = await httpRequest(srv.port, 'GET', '/notify/h1/json?since=all&poll=1');
+        assert.ok(since.body.includes(zh), 'decoded title is what the ring replays');
+    } finally { await srv.finish(); }
+});
+
 run();
