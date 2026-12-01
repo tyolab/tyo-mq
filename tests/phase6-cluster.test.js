@@ -526,7 +526,18 @@ test('cluster enabled by a settings (re)load AFTER start joins the cluster (file
         assert.ok(n2.server.cluster, 'initCluster ran when the settings file landed');
         await n2.server.cluster.ready;
         assert.strictEqual(n2.server.cluster.nodeId, 'n2');
-        // (cross-node propagation itself is covered by the tests above; this one pins the trigger)
+        // The RELAY must be wired too (it used to be wired only at create()): a
+        // producer on node 1 reaches a consumer on the late-enabled node 2.
+        await delay(200);
+        const producer = await relayFactory(n1.port).createProducer('late-relay-producer');
+        const consumer = await relayFactory(n2.port).createConsumer('late-relay-consumer');
+        const received = [];
+        consumer.subscribe(producer.name, 'late-cross-node', function (m) { received.push(m); });
+        await delay(400);
+        producer.produce('late-cross-node', 'relayed-after-late-join');
+        await delay(900);
+        assert.deepStrictEqual(received, ['relayed-after-late-join'], 'relay wired on the late-joined node');
+        producer.disconnect(); consumer.disconnect();
         // idempotent: a second change does not create a second sync
         const before = n2.server.cluster;
         n2.server.settings.merge({ cluster: { enabled: true, prefix: 'tyo-mq:cluster' } });
