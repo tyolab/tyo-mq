@@ -154,6 +154,57 @@ server {
 }
 ```
 
+## 3b. Alternative: a floating IP instead of a load balancer
+
+If every client connects with `transports: ["websocket"]` (the official
+tyo-mq clients do), socket.io's handshake is a single upgraded connection
+and sticky sessions are unnecessary. A two-node LAN deployment can then skip
+the balancer: give the cluster one floating IP (VRRP via keepalived) and a
+DNS name for it, point clients at that name, and let the IP follow a healthy
+node. Both nodes run tyo-mq all the time; live routing between them goes
+through Redis as described above.
+
+Redis is the shared state, so it needs the same treatment: run the primary on
+the node that normally holds the VIP and a replica on the other, and let
+keepalived's notify script promote the replica when the VIP moves. Both
+brokers then point at `redis://…@<VIP>:6379` and reconnect to whichever
+instance is primary.
+
+```conf
+# /etc/keepalived/keepalived.conf on the PRIMARY node (BACKUP node: state BACKUP, lower priority)
+vrrp_script chk_tyo_mq {
+    script "/usr/bin/curl -fsS -m 2 http://127.0.0.1:17352/health"
+    interval 3
+    fall 2
+    rise 2
+}
+vrrp_instance TYO_MQ {
+    state MASTER
+    interface eth0
+    virtual_router_id 52
+    priority 150              # BACKUP: 100
+    advert_int 1
+    nopreempt                 # fail back by hand, after re-syncing Redis
+    authentication { auth_type PASS  auth_pass <short-shared-secret> }
+    virtual_ipaddress { 10.0.0.50/24 }
+    track_script { chk_tyo_mq }
+    notify_master "/usr/local/sbin/tyo-mq-redis-promote"
+    notify_backup "/usr/local/sbin/tyo-mq-redis-demote 10.0.0.50"
+}
+```
+
+```bash
+# /usr/local/sbin/tyo-mq-redis-promote — this node now owns the VIP
+redis-cli -a "$REDIS_PASSWORD" REPLICAOF NO ONE
+# /usr/local/sbin/tyo-mq-redis-demote <vip> — the other node owns the VIP
+redis-cli -a "$REDIS_PASSWORD" REPLICAOF "$1" 6379
+```
+
+Redis on both nodes: `bind 0.0.0.0` (firewalled to the two nodes),
+`requirepass`/`masterauth` set to the same password, `appendonly yes`,
+`replica-serve-stale-data no`. With `nopreempt`, a recovered primary stays
+BACKUP (and re-syncs as a replica) until you move the VIP back deliberately.
+
 ## 4. Verify the cluster
 
 From any machine that can reach the nodes:
