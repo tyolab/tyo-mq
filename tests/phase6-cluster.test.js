@@ -546,4 +546,33 @@ test('cluster enabled by a settings (re)load AFTER start joins the cluster (file
     } finally { await n2.close(); await n1.close(); }
 });
 
+test("a node keeps its OWN `cluster` block (node_id) when it adopts a peer's settings — two nodes with one id would drop each other's relayed messages", async () => {
+    const { startServer, delay } = require('./helpers');
+    const hub = new FakeRedisHub();
+    const n1 = await startServer({ cluster: { enabled: true, client: hub.createClient(), subscriber: hub.createClient(), node_id: 'keep-1', prefix: 'tyo-mq:keep' } });
+    await n1.server.cluster.ready;
+    // node 1's published document carries its cluster block (node_id keep-1)
+    n1.server.settings.merge({ cluster: { enabled: true, node_id: 'keep-1', prefix: 'tyo-mq:keep' }, auth: { realms: { 'apps:keep:r': { required: true } } } });
+    await delay(50);
+    const n2 = await startServer({ cluster: { enabled: true, client: hub.createClient(), subscriber: hub.createClient(), node_id: 'keep-2', prefix: 'tyo-mq:keep' } });
+    try {
+        await n2.server.cluster.ready;
+        await delay(100);
+        const c2 = n2.server.settings.get('cluster') || {};
+        assert.notStrictEqual(c2.node_id, 'keep-1', 'peer node_id must not be adopted: ' + JSON.stringify(c2));
+        assert.strictEqual(n2.server.cluster.nodeId, 'keep-2');
+        // (managed-setting propagation is covered by the first tests in this file)
+        // and the relay works (distinct ids)
+        const producer = await relayFactory(n1.port).createProducer('keep-producer');
+        const consumer = await relayFactory(n2.port).createConsumer('keep-consumer');
+        const received = [];
+        consumer.subscribe(producer.name, 'keep-event', function (m) { received.push(m); });
+        await delay(400);
+        producer.produce('keep-event', 'across');
+        await delay(900);
+        assert.deepStrictEqual(received, ['across']);
+        producer.disconnect(); consumer.disconnect();
+    } finally { await n2.close(); await n1.close(); }
+});
+
 run();
