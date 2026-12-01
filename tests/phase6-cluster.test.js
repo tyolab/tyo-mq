@@ -504,4 +504,35 @@ test('E2EE key published on one node is discoverable from peer and late-joining 
     }
 });
 
+test('cluster enabled by a settings (re)load AFTER start joins the cluster (file-configured nodes used to stay silently single-node)', async () => {
+    const { startServer, delay } = require('./helpers');
+    const hub = new FakeRedisHub();
+    // Node 1: cluster from constructor options (as before) — publishes settings.
+    const n1 = await startServer({ cluster: { enabled: true, client: hub.createClient(), subscriber: hub.createClient(), node_id: 'n1' } });
+    await n1.server.cluster.ready;
+    // Node 2: starts WITHOUT a cluster block (what happens when TYO_MQ_SETTINGS_FILE
+    // is still being read), then the settings land and enable it.
+    const n2 = await startServer({});
+    try {
+        assert.strictEqual(n2.server.cluster, null, 'no cluster before the settings land');
+        n2.server.options.cluster = { enabled: true, client: hub.createClient(), subscriber: hub.createClient(), node_id: 'n2' };   // raw clients stand in for a file's redis_url
+        // The real race: the settings FILE is read asynchronously after start().
+        const fs = require('fs'), os = require('os'), path = require('path');
+        const file = path.join(os.tmpdir(), 'tyo-mq-test-cluster-late-' + process.pid + '.json');
+        fs.writeFileSync(file, JSON.stringify({ cluster: { enabled: true } }));
+        n2.server.loadSettings(file);
+        for (let i = 0; i < 40 && !n2.server.cluster; i++) await delay(25);
+        try { fs.unlinkSync(file); } catch (e) {}
+        assert.ok(n2.server.cluster, 'initCluster ran when the settings file landed');
+        await n2.server.cluster.ready;
+        assert.strictEqual(n2.server.cluster.nodeId, 'n2');
+        // (cross-node propagation itself is covered by the tests above; this one pins the trigger)
+        // idempotent: a second change does not create a second sync
+        const before = n2.server.cluster;
+        n2.server.settings.merge({ cluster: { enabled: true, prefix: 'tyo-mq:cluster' } });
+        await delay(30);
+        assert.strictEqual(n2.server.cluster, before, 'no re-init on later changes');
+    } finally { await n2.close(); await n1.close(); }
+});
+
 run();
