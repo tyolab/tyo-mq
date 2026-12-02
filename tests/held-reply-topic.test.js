@@ -125,4 +125,32 @@ test('ttl: a held -up frame past its ttl is not replayed', async () => {
     } finally { await srv.close(); env.restore(); }
 });
 
+test('each wake decision is logged with realm, identity, kind and outcome (1.12.8) — the journal can answer "did the broker wake that phone?"', async () => {
+    const env = installPushEnv();
+    const srv = await startServer({ auth: { realms: { default: { push: { default_wake: 'alert', alert: { title: 'Hilia', body: 'New message' } } } } } });
+    const lines = []; const base = srv.server.logger;
+    srv.server.logger = Object.assign({}, base, { log: (...a) => { lines.push(a.map(String).join(' ')); }, warn: (...a) => { lines.push(a.map(String).join(' ')); } });
+    try {
+        const phone = await armPhone(srv.port);
+        phone.disconnect();
+        await delay(150);
+        const browser = await connect(srv.port);
+        browser.emit('PRODUCER', { name: 'hilia-link-abc123' });
+        await delay(100);
+        browser.emit('PRODUCE', { event: TOPIC, message: { enc: true, sealed: 'bytes-log' }, from: 'hilia-link-abc123', guaranteed: true, ttl: 600, wake: 'silent' });
+        await delay(400);
+        const wakeLines = lines.filter(l => /^push wake:/.test(l));
+        const line = wakeLines.find(l => /realm='default' identity='chat-1' kind=silent outcome=sent/.test(l));
+        assert.ok(line, 'wake decision logged: ' + JSON.stringify(wakeLines));
+        assert.ok(!/tok-phone/.test(line) && !/bytes-log/.test(line), 'never the token or the payload');
+        // a second frame inside the coalesce window logs the skip reason instead of a second send
+        browser.emit('PRODUCE', { event: TOPIC, message: { enc: true, sealed: 'bytes-log-2' }, from: 'hilia-link-abc123', guaranteed: true, ttl: 600, wake: 'silent' });
+        await delay(300);
+        const second = lines.filter(l => /^push wake:/.test(l));
+        assert.strictEqual(second.length, 2, JSON.stringify(second));
+        assert.ok(/outcome=(coalesced|[a-z_-]+)/.test(second[1]) && !/outcome=sent/.test(second[1]), 'coalesced wake logged with its reason: ' + second[1]);
+        browser.disconnect();
+    } finally { await srv.close(); env.restore(); }
+});
+
 run();
