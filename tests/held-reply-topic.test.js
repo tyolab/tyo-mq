@@ -153,4 +153,47 @@ test('each wake decision is logged with realm, identity, kind and outcome (1.12.
     } finally { await srv.close(); env.restore(); }
 });
 
+test('frozen phone (socket open, never ACKs): the first ack timeout fires the wake; at the retry cap the frame is HELD (not dead-lettered) and replays on re-SUBSCRIBE', async () => {
+    const env = installPushEnv();
+    const srv = await startServer({ auth: { realms: { default: { push: { default_wake: 'alert', alert: { title: 'Hilia', body: 'New message' } } } } } });
+    const lines = []; const base = srv.server.logger;
+    srv.server.logger = Object.assign({}, base, { log: (...a) => lines.push(a.map(String).join(' ')), warn: (...a) => lines.push(a.map(String).join(' ')) });
+    try {
+        const nt = srv.server._push.config.transport;
+        // phone: connected, durable + manual ack, SHORT ack timeout and 2 attempts, registered for push — and it never ACKs (SIGSTOP)
+        const phone = await connect(srv.port);
+        phone.emit('CONSUMER', { name: 'chat-1' });
+        phone.emit('SUBSCRIBE', { event: TOPIC, producer: 'TYO-MQ-ALL', consumer: 'chat-1', consumer_id: 'chat-1', durable: true, manual_ack: true, mode: 'topic', ack_timeout: '300ms', retry: { max_attempts: 2, delay: '100ms' } });
+        await delay(150);
+        assert.strictEqual((await emitAck(phone, 'PUSH_REGISTER', { identity: 'chat-1', transport: 'null', token: 'tok-phone', app_id: 'hilia' })).ok, true);
+        const seen = []; phone.on(EVENT, m => seen.push(m));            // delivered live… to a frozen app
+
+        const browser = await connect(srv.port);
+        browser.emit('PRODUCER', { name: 'hilia-link-abc123' });
+        await delay(100);
+        browser.emit('PRODUCE', { event: TOPIC, message: { enc: true, sealed: 'frozen-1' }, from: 'hilia-link-abc123', guaranteed: true, ttl: 600, wake: 'silent' });
+        await delay(150);
+        assert.strictEqual(seen.length, 1, 'delivered live (the socket is up)');
+        assert.strictEqual(nt.sent.length, 0, 'no wake yet: consumer looked online');
+        await delay(400);                                                // > ack_timeout 300 ms
+        assert.strictEqual(nt.sent.length, 1, 'first ack timeout → ONE silent wake');
+        assert.strictEqual(nt.sent[0].token, 'tok-phone'); assert.strictEqual(nt.sent[0].alert, undefined, 'frame hint silent wins over realm default alert');
+        assert.ok(lines.some(l => /push wake: realm='default' identity='chat-1' kind=silent outcome=sent/.test(l)), 'decision logged');
+        await delay(900);                                                // retry + second timeout → cap reached
+        assert.ok(lines.some(l => /held after 2 unacked attempt\(s\) — consumer has a push endpoint/.test(l)), 'held, not dead-lettered: ' + JSON.stringify(lines.filter(l => /held|dead/i.test(l))));
+        assert.ok(!lines.some(l => /DLQ|dead-letter/i.test(l) && !/held/.test(l)), 'nothing dead-lettered');
+
+        // the app is unfrozen/reopened: it re-identifies and re-SUBSCRIBEs → the held frame replays
+        phone.disconnect(); await delay(200);
+        const phone2 = await connect(srv.port);
+        const got = []; phone2.on(EVENT, m => got.push(m));
+        phone2.emit('CONSUMER', { name: 'chat-1' });
+        phone2.emit('SUBSCRIBE', { event: TOPIC, producer: 'TYO-MQ-ALL', consumer: 'chat-1', consumer_id: 'chat-1', durable: true, manual_ack: true, mode: 'topic' });
+        await delay(500);
+        assert.strictEqual(got.length, 1, 'held frame replayed on re-SUBSCRIBE: ' + JSON.stringify(got));
+        assert.ok(got[0].msgId || got[0].msg_id || got[0].id, 'replay carries a msgId to ACK');
+        phone2.disconnect(); browser.disconnect();
+    } finally { await srv.close(); env.restore(); }
+});
+
 run();
