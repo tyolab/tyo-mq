@@ -98,7 +98,11 @@ test('phone away: a guaranteed/ttl/wake:silent -up frame is held, wakes the phon
         phone.emit('SUBSCRIBE', { event: TOPIC, producer: 'TYO-MQ-ALL', consumer: 'chat-1', consumer_id: 'chat-1', durable: true, manual_ack: true, mode: 'topic' });
         await delay(400);
         assert.strictEqual(third.length, 0, 'ACKed frame is not replayed');
-        assert.strictEqual(nt.sent.length, 1, 'no further wakes while the phone was online for the replays');
+        // 1.12.11: the FIRST re-SUBSCRIBE above received the replay and the phone
+        // closed cleanly WITHOUT ACKing it — a frame pending at a close, whatever
+        // the reason, re-arms exactly one wake (coalesced). After the ACKed close
+        // nothing was pending, so no third wake.
+        assert.strictEqual(nt.sent.length, 2, 'one more wake for the un-ACKed frame at the clean close, none after the ACKed one');
         phone.disconnect(); browser.disconnect();
     } finally { await srv.close(); env.restore(); }
 });
