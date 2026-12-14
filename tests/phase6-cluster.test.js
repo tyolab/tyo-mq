@@ -575,4 +575,169 @@ test("a node keeps its OWN `cluster` block (node_id) when it adopts a peer's set
     } finally { await n2.close(); await n1.close(); }
 });
 
+// ── resilience (2026-12-12 gateway outage) ────────────────────────────────────
+
+// A hub client whose first N connects fail, like Redis being unreachable while
+// the broker boots, and which can emit node-redis lifecycle events.
+const EventEmitter = require('events');
+function FlakyHubClient(hub, state) {
+    FakeHubClient.call(this, hub);
+    EventEmitter.call(this);
+    this.state = state;
+    this.isOpen = false;
+}
+Object.setPrototypeOf(FlakyHubClient.prototype, FakeHubClient.prototype);
+Object.assign(FlakyHubClient.prototype, EventEmitter.prototype);
+FlakyHubClient.prototype.connect = function () {
+    if (this.state.failConnects > 0) {
+        this.state.failConnects--;
+        const err = new Error('connect EHOSTUNREACH 192.0.2.1:6379');
+        return Promise.reject(err);
+    }
+    this.isOpen = true;
+    return Promise.resolve();
+};
+FlakyHubClient.prototype.destroy = function () { this.isOpen = false; this.state.destroyed++; };
+
+function recordingFetch(sent) {
+    return function (url, init) {
+        sent.push({ title: init.headers.Title, priority: init.headers.Priority, body: init.body, auth: init.headers.Authorization });
+        return Promise.resolve({ ok: true, status: 200 });
+    };
+}
+
+test('a redis socket error on a cluster client is logged, never crashes the broker (unhandled error event)', async () => {
+    const ClusterSync = require('../lib/cluster');
+    const hub = new FakeRedisHub();
+    const state = { failConnects: 0, destroyed: 0 };
+    const client = new FlakyHubClient(hub, state);
+    const subscriber = new FlakyHubClient(hub, state);
+    const sync = new ClusterSync({ client, subscriber, node_id: 'x' });
+    const changes = [];
+    sync.onStateChange((next, prev) => changes.push(prev + '>' + next));
+    await sync.connect();
+    assert.strictEqual(sync.state, 'ok');
+    // Without a listener this throws "Unhandled 'error' event" and kills the process.
+    client.emit('error', Object.assign(new Error('read ETIMEDOUT'), { code: 'ETIMEDOUT' }));
+    assert.strictEqual(sync.state, 'down');
+    subscriber.emit('reconnecting');
+    client.emit('ready');
+    assert.strictEqual(sync.state, 'down', 'still down until BOTH clients are ready');
+    subscriber.emit('ready');
+    assert.strictEqual(sync.state, 'ok');
+    assert.deepStrictEqual(changes, ['connecting>ok', 'ok>down', 'down>ok']);
+});
+
+test('cluster sync whose first connect fails (redis down at boot) retries and joins the relay — and alerts', async () => {
+    const hub = new FakeRedisHub();
+    const state = { failConnects: 1, destroyed: 0 };
+    const sent = [];
+    const nodeA = await clusterNode(hub, 'p6-retry');
+    const nodeB = await startServer({
+        auth: {
+            enabled: true,
+            tokens: [
+                { token: ADMIN_TOKEN, realm: '*', role: 'admin' },
+                { token: RELAY_TOKEN, realm: 'phase6-relay-realm', role: 'both' }
+            ]
+        },
+        cluster: {
+            enabled: true, prefix: 'p6-retry', node_id: 'retry-b', retry_min_ms: 300,
+            client: new FlakyHubClient(hub, state), subscriber: new FlakyHubClient(hub, state)
+        },
+        alerts: { enabled: true, url: 'http://notify.invalid/notify/t', token: 'tkn', crash: false, on_start: false, fetch: recordingFetch(sent) }
+    });
+    let producer, consumer;
+    try {
+        await delay(1200);
+        assert.strictEqual(state.failConnects, 0, 'the failing connect was attempted');
+        assert.ok(state.destroyed >= 1, 'the failed sync was torn down');
+
+        producer = await relayFactory(nodeA.port).createProducer('retry-producer');
+        consumer = await relayFactory(nodeB.port).createConsumer('retry-consumer');
+        const received = [];
+        consumer.subscribe(producer.name, 'retry-event', m => received.push(m));
+        await delay(400);
+        producer.produce('retry-event', 'after-retry');
+        await delay(900);
+        assert.deepStrictEqual(received, ['after-retry'], 'node B must receive relayed messages after the retry');
+
+        const titles = sent.map(a => a.title);
+        assert.ok(titles.some(t => /retry-b|FAILED to start/.test(t) && /FAILED to start/.test(t)), 'startup failure alerted: ' + titles);
+        assert.ok(titles.some(t => /recovered/.test(t)), 'recovery alerted: ' + titles);
+        assert.ok(sent.every(a => a.auth === 'Bearer tkn'));
+        assert.ok(sent.every(a => !/tkn/.test(a.body) && !/tkn/.test(a.title)), 'token never in alert text');
+    } finally {
+        if (producer) producer.disconnect();
+        if (consumer) consumer.disconnect();
+        await nodeB.close();
+        await nodeA.close();
+    }
+});
+
+test('a running cluster that loses redis alerts once after the grace period, and again on recovery', async () => {
+    const hub = new FakeRedisHub();
+    const state = { failConnects: 0, destroyed: 0 };
+    const sent = [];
+    const client = new FlakyHubClient(hub, state);
+    const subscriber = new FlakyHubClient(hub, state);
+    const node = await startServer({
+        cluster: { enabled: true, prefix: 'p6-down', node_id: 'down-n', down_alert_after_ms: 200, client, subscriber },
+        alerts: { enabled: true, url: 'http://notify.invalid/notify/t', no_token: true, crash: false, on_start: false, fetch: recordingFetch(sent) }
+    });
+    try {
+        await delay(200);
+        // A blip shorter than the grace period stays quiet.
+        client.emit('error', new Error('read ETIMEDOUT'));
+        await delay(50);
+        client.emit('ready');
+        await delay(300);
+        assert.strictEqual(sent.length, 0, 'short blip must not alert: ' + sent.map(a => a.title));
+
+        client.emit('error', new Error('read ETIMEDOUT'));
+        await delay(400);
+        assert.ok(sent.some(a => /DOWN/.test(a.title) && a.priority === '5'), 'down alerted: ' + sent.map(a => a.title));
+        client.emit('ready');
+        await delay(50);
+        assert.ok(sent.some(a => /recovered/.test(a.title)), 'recovery alerted: ' + sent.map(a => a.title));
+    } finally {
+        await node.close();
+    }
+});
+
+test("a node keeps its OWN `alerts` block when it adopts a peer's settings", async () => {
+    const hub = new FakeRedisHub();
+    const n1 = await startServer({ cluster: { enabled: true, client: hub.createClient(), subscriber: hub.createClient(), node_id: 'al-1', prefix: 'tyo-mq:al' } });
+    n1.server.settings.merge({ cluster: { enabled: true, node_id: 'al-1', prefix: 'tyo-mq:al' }, alerts: { enabled: false, name: 'one' } });
+    await delay(200);
+    const n2 = await startServer({ cluster: { enabled: true, client: hub.createClient(), subscriber: hub.createClient(), node_id: 'al-2', prefix: 'tyo-mq:al' } });
+    try {
+        n2.server.settings.merge({ alerts: { enabled: false, name: 'two' } });
+        await delay(100);
+        // A peer publishes a settings document carrying ITS alerts block.
+        const ClusterSync = require('../lib/cluster');
+        const peer = new ClusterSync({ client: hub.createClient(), subscriber: hub.createClient(), node_id: 'al-peer', prefix: 'tyo-mq:al' });
+        await peer.connect();
+        await peer.publishSettings({ alerts: { enabled: false, name: 'peer' }, marker: 'from-peer' });
+        await delay(400);
+        assert.strictEqual(n2.server.settings.get('marker'), 'from-peer', 'node 2 adopted the peer document');
+        assert.strictEqual(n2.server.settings.get('alerts').name, 'two', 'node 2 kept its own alerts block');
+    } finally { await n2.close(); await n1.close(); }
+});
+
+test('alerts dedupe by key within the repeat window and never throw on transport failure', async () => {
+    const Alerts = require('../lib/alerts');
+    let now = 1000;
+    const sent = [];
+    const a = new Alerts({ now: () => now, config: { url: 'http://x/notify/t', no_token: true, repeat_ms: 1000, fetch: recordingFetch(sent) } });
+    assert.strictEqual(await a.send('k', { title: 't' }), true);
+    assert.strictEqual(await a.send('k', { title: 't' }), false);
+    now += 1001;
+    assert.strictEqual(await a.send('k', { title: 't' }), true);
+    const failing = new Alerts({ config: { url: 'http://x', no_token: true, fetch: () => Promise.reject(new Error('net down')) } });
+    assert.strictEqual(await failing.send('k', {}), false);
+    const disabled = new Alerts({ config: {} });
+    assert.strictEqual(disabled.enabled, false);
+});
+
 run();

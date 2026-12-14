@@ -241,6 +241,50 @@ A consumer connecting to any node with the realm's pre-shared key must get
   falls back to per-node (fail-open). Re-sync happens on the next successful
   publish.
 
+## Redis outages and health
+
+- A Redis connection error never stops the broker. node-redis reconnects by
+  itself and re-subscribes the relay channels. While the link is down, messages
+  produced on other nodes don't reach this node's consumers.
+- If Redis is unreachable when the broker **starts**, cluster sync retries with
+  backoff (5 s doubling to 60 s; tune with `cluster.retry_min_ms` /
+  `cluster.retry_max_ms`) until it connects. Before 1.12.12 a single failed
+  start left the node out of the cluster until a manual restart.
+- `GET /health` reports `cluster`: `ok`, `connecting`, `down`, `retrying` or
+  `off` (null when clustering is disabled). It also reports `storage`
+  (`backend`, `fell_back`) when durable storage was probed. The status stays
+  200, so a keepalived check does not move the VIP because of a shared-Redis
+  outage that affects both nodes.
+
+## Failure alerts (TYO Notify)
+
+Any ntfy-compatible publish endpoint can receive the broker's failure alerts:
+
+```json
+"alerts": {
+  "enabled": true,
+  "url": "https://freemq.tyo.com.au/notify/<private-topic>",
+  "token_file": "/etc/tyo-mq/alerts.token",
+  "name": "bus gateway"
+}
+```
+
+The broker sends an alert when:
+
+| Event | Priority |
+|---|---|
+| the broker starts (a crash or reboot restart shows up here; disable with `"on_start": false`) | 3 |
+| the broker crashes (it still exits 1 for systemd; disable with `"crash": false`) | 5 |
+| cluster sync fails to start, or has not connected 15 s after start | 5 |
+| the cluster Redis link has been down for 15 s (`cluster.down_alert_after_ms`) | 5 |
+| the cluster link recovers | 3 |
+| a relay publish fails | 5 |
+| durable storage falls back to sqlite at startup | 4 |
+
+Each alert key repeats at most once per `repeat_ms` (default 10 min). The token
+file is read on every send, so you can rotate it without a restart, and the
+token never appears in logs or alert text.
+
 ## Sizing
 
 For settings sync alone, Redis traffic is a few commands per management
