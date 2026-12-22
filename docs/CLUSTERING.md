@@ -256,6 +256,28 @@ A consumer connecting to any node with the realm's pre-shared key must get
   200, so a keepalived check does not move the VIP because of a shared-Redis
   outage that affects both nodes.
 
+## Heartbeat for busy clients
+
+The broker pings every client every 5 s and drops one that hasn't answered
+within 10 s. That's right for phones, where push wake depends on noticing a
+dead client fast. A client that blocks its event loop for longer, such as a
+trading server doing heavy work at bar close, is dropped while it's still
+alive, and anything it emits during the stall is lost. Lengthen the window per
+node with environment variables (a systemd drop-in, for example):
+
+```ini
+# /etc/systemd/system/tyo-mq.service.d/heartbeat.conf
+[Service]
+Environment=TYO_MQ_PING_INTERVAL_MS=25000
+Environment=TYO_MQ_PING_TIMEOUT_MS=60000
+```
+
+Values from 1000 to 600000 ms are accepted. Anything else is ignored and logged,
+and the broker logs the values in force at startup. Clients adopt the server's
+values on connect. Give every node in a cluster the same values. The trade-off:
+a client that has really died is noticed only after up to interval + timeout
+(85 s with the values above).
+
 ## Failure alerts (TYO Notify)
 
 Any ntfy-compatible publish endpoint can receive the broker's failure alerts:

@@ -68,7 +68,28 @@ var maxHttpBufferSize = parseInt(process.env.TYO_MQ_MAX_HTTP_BUFFER_SIZE, 10);
 if (Number.isFinite(maxHttpBufferSize) && maxHttpBufferSize > 0)
     serverOptions.maxHttpBufferSize = maxHttpBufferSize;
 
+// Heartbeat: socket.io pings every pingInterval and drops a client that has
+// not answered within pingTimeout. The 5 s / 10 s default notices a dead phone
+// fast (push wake depends on it). A bus whose clients can block their event
+// loop for >10 s (trading servers at bar close) needs a longer window, or the
+// broker drops a live client and anything it emits in the stall is lost. Set
+// per deploy, e.g. TYO_MQ_PING_INTERVAL_MS=25000 TYO_MQ_PING_TIMEOUT_MS=60000.
+['PING_INTERVAL', 'PING_TIMEOUT'].forEach(function (name) {
+    var raw = process.env['TYO_MQ_' + name + '_MS'];
+    if (raw === undefined || raw === '')
+        return;
+    var ms = parseInt(raw, 10);
+    var key = name === 'PING_INTERVAL' ? 'pingInterval' : 'pingTimeout';
+    if (!Number.isFinite(ms) || ms < 1000 || ms > 600000) {
+        console.error('Ignoring TYO_MQ_' + name + '_MS=' + JSON.stringify(raw) + ' (want 1000-600000 ms); keeping ' + serverOptions[key]);
+        return;
+    }
+    serverOptions[key] = ms;
+});
+
 var server = new Server(serverOptions);
+if (server.logger && server.logger.log)
+    server.logger.log('Heartbeat: pingInterval ' + serverOptions.pingInterval + ' ms, pingTimeout ' + serverOptions.pingTimeout + ' ms');
 
 if (process.env.TYO_MQ_SETTINGS_FILE)
     server.loadSettings(process.env.TYO_MQ_SETTINGS_FILE);
