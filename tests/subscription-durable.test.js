@@ -161,4 +161,49 @@ test('anonymous (socket-id) consumers are not persisted; subscription_store:fals
     }
 });
 
+test('DURABLE_REPLAY marker: after a SUBSCRIBE replay the consumer gets {event, count} AFTER the replayed frames (0 when nothing is held)', async () => {
+    const files = { messages: tmp('msgs'), subs: tmp('subs') };
+    const srv = await startDurable(files);
+    let consumer = await connect(srv.port);
+    try {
+        consumer.emit('CONSUMER', { name: 'chat-link' });
+        consumer.emit('SUBSCRIBE', { event: 'hilia-link-9-up', producer: 'TYO-MQ-ALL', consumer: 'chat-link', consumer_id: 'chat-link' });
+        await delay(200);
+        consumer.disconnect();
+        await delay(100);
+
+        const producer = await connect(srv.port);
+        producer.emit('PRODUCER', { name: 'browser' });
+        await delay(100);
+        for (const n of [1, 2])
+            producer.emit('PRODUCE', { event: 'hilia-link-9-up', message: { part: n }, from: 'browser', guaranteed: true });
+        await delay(300);
+        producer.disconnect();
+
+        consumer = await connect(srv.port);
+        const order = [];
+        consumer.on('CONSUME-tyo-mq-all-hilia-link-9-up', m => order.push('msg' + m.message.part));
+        consumer.on('DURABLE_REPLAY', m => order.push('replay:' + m.count + ':' + m.event));
+        consumer.emit('CONSUMER', { name: 'chat-link' });
+        consumer.emit('SUBSCRIBE', { event: 'hilia-link-9-up', producer: 'TYO-MQ-ALL', consumer: 'chat-link', consumer_id: 'chat-link' });
+        await delay(400);
+        assert.deepStrictEqual(order, ['msg1', 'msg2', 'replay:2:tyo-mq-all-hilia-link-9-up']);
+        consumer.disconnect();
+        await delay(100);
+
+        // Nothing held now (auto-ack replay): the marker still comes, with 0.
+        consumer = await connect(srv.port);
+        const again = [];
+        consumer.on('DURABLE_REPLAY', m => again.push(m.count));
+        consumer.emit('CONSUMER', { name: 'chat-link' });
+        consumer.emit('SUBSCRIBE', { event: 'hilia-link-9-up', producer: 'TYO-MQ-ALL', consumer: 'chat-link', consumer_id: 'chat-link' });
+        await delay(400);
+        assert.deepStrictEqual(again, [0]);
+    } finally {
+        consumer.disconnect();
+        await srv.close();
+        rm(files.messages); rm(files.subs);
+    }
+});
+
 run();

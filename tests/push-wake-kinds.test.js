@@ -208,6 +208,42 @@ test('fireWake: kind:false is skipped as suppressed; alert passes kind + realm c
     assert.ok(debug.every((m) => m.indexOf('t1') < 0), 'debug never carries the token');
 });
 
+test('fireWake: alert wakes coalesce on their own short window — a recent silent wake never swallows an alert, a redial >3 s later rings again', async () => {
+    const reg = new push.TokenRegistry();
+    reg.register('r', 'bob', { transport: 'null', token: 't1' });
+    const cfg = push.loadConfig({ TYO_MQ_PUSH_TRANSPORT: 'null' });
+    const fire = (now, kind) => push.fireWake(cfg, reg, 'r', 'bob', { now, kind, alert: HILIA_ALERT, coalesceWindowMs: 10000 });
+    assert.strictEqual((await fire(1000, 'silent')).sent, 1);          // a text
+    assert.strictEqual((await fire(1500, 'alert')).sent, 1, 'call OFFER right after a text still rings');
+    assert.strictEqual((await fire(2000, 'silent')).skipped, 'coalesced', 'silent still coalesces with silent');
+    assert.strictEqual((await fire(3000, 'alert')).skipped, 'coalesced', 'a double-fired OFFER inside 3 s is one ring');
+    assert.strictEqual(push.PUSH_ALERT_COALESCE_WINDOW_MS, 3000);
+    assert.strictEqual((await fire(5000, 'alert')).sent, 1, 'a redial 3.5 s after the missed call rings');
+    reg.resetCoalesce('r', 'bob');
+    assert.strictEqual((await fire(5100, 'alert')).sent, 1, 'resetCoalesce clears the alert window too');
+});
+
+test('SEALED_DELIVER per-message ttl: shortens the sealed inbox lifetime, is capped at the server value, and rejects junk', async () => {
+    const env = installSealedEnv(), penv = installPushEnv();
+    const srv = await startServer(realmOptions());
+    try {
+        const seen = [];
+        const store = srv.server.store;
+        const orig = store.enqueue.bind(store);
+        store.enqueue = (realm, event, entry) => { if (String(event).indexOf('sealed:') === 0) seen.push(entry.ttl); return orig(realm, event, entry); };
+        const cap = srv.server._push.sealedInboxTtlSeconds;
+        const uak = Buffer.alloc(16, 3);
+        await offlineBob(srv, uak);
+        assert.strictEqual((await sealedSend(srv, uak, { ttl: 60, wake: 'alert' })).delivered, 'queued');
+        assert.strictEqual((await sealedSend(srv, uak, { ttl: cap * 10 })).delivered, 'queued');
+        assert.strictEqual((await sealedSend(srv, uak)).delivered, 'queued');
+        const bad = await sealedSend(srv, uak, { ttl: -5 });
+        assert.strictEqual(bad.ok, false); assert.strictEqual(bad.code, 400);
+        assert.strictEqual((await sealedSend(srv, uak, { ttl: 'abc' })).code, 400);
+        assert.deepStrictEqual(seen, [60, cap, cap]);
+    } finally { await srv.close(); penv.restore(); env.restore(); }
+});
+
 // ── integration: per-message hint + realm default ──────────────────────────
 
 test('no hint + no realm config → silent wake (today\'s behaviour, unchanged)', async () => {

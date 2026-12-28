@@ -446,7 +446,24 @@ default, set with `set_realm_push {realm, default_wake, alert: {title, body,
 collapse_id, thread_id, extra}}`; the alert copy is realm configuration, never
 message content, and the broker hardcodes no product name. Wakes are coalesced
 per identity for a few seconds and the window resets whenever the identity
-reconnects, so every offline episode gets its own wake. `PUSH_WAKE_STATS`
+reconnects, so every offline episode gets its own wake. Alert wakes coalesce
+only with other alerts, on a shorter 3 s window, so a silent wake just before
+never swallows an alert (e.g. a call offer right after a text) and a redial
+rings again. `SEALED_DELIVER` also accepts a top-level `ttl` (seconds, like
+`PRODUCE`'s) that can only shorten the sealed inbox lifetime — use it for
+signals that are worthless when late. After every durable `SUBSCRIBE` replay
+the consumer receives `DURABLE_REPLAY {event, count}`, emitted after the
+replayed frames, so a push-woken client knows exactly how many held entries
+to wait for (`count` is 0 when nothing was held).
+
+**TURN relay credentials.** With a `turn` block in settings
+(`{secret_file, urls, ttl_seconds: 3600, realm, rate_per_hour: 20}`), any
+authenticated socket — signed-in or anonymous — can request a short-lived
+coturn REST login with `TURN_CREDENTIALS` (ack: `{ok, urls, username,
+credential, ttl}`; `username` is `<unix expiry>:<random tag>` and carries no
+identity, `credential` is base64 HMAC-SHA1 under the coturn
+`static-auth-secret`). The secret file is re-read on every mint, so rotation is
+just overwriting it. `PUSH_WAKE_STATS`
 (any authenticated socket, its own realm) returns a since-boot tally of wake
 decisions per recipient — alert / silent / suppressed, sent vs. skipped and why —
 plus a pair-free per-sender count of suppressed wakes, so a client that is
