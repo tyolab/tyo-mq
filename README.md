@@ -456,6 +456,20 @@ the consumer receives `DURABLE_REPLAY {event, count}`, emitted after the
 replayed frames, so a push-woken client knows exactly how many held entries
 to wait for (`count` is 0 when nothing was held).
 
+**Call wakes (iOS PushKit).** `wake: "call"` marks a call offer. An identity
+that registered a PushKit token with `PUSH_REGISTER {transport: "apns-voip",
+token, env}` (one slot per identity, beside its `apns` one; a new token
+replaces the old) gets exactly one VoIP push (`apns-push-type: voip`, topic
+`<bundle id>.voip`, priority 10, expiring after 60 s, body `{type:"wake",
+kind:"call"}` plus the realm alert's marker keys set to `"call"`) instead of
+the alert; every other endpoint gets the ordinary alert. If no VoIP push gets
+through, the alert goes to the identity's `apns` endpoint instead. `apns-voip`
+exists whenever `apns` is configured and uses the same key. The broker never
+sends a VoIP push for anything but a call: silent and alert wakes skip that
+slot, and a call wake older than 45 s (a late ack-timeout re-wake) is
+downgraded to an alert. Call wakes coalesce only with each other, on the 3 s
+window; a dead VoIP token (410 / BadDeviceToken) removes only that slot.
+
 **TURN relay credentials.** With a `turn` block in settings
 (`{secret_file, urls, ttl_seconds: 3600, realm, rate_per_hour: 20}`), any
 authenticated socket — signed-in or anonymous — can request a short-lived
